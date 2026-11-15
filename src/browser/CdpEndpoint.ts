@@ -6,6 +6,7 @@ import { z } from "zod";
 import {
   CDP_DISCOVERY_RESPONSE_TIMEOUT_MS,
   cdpCommandTimeoutUnrelatedControl,
+  cdpDiscoveryTimeoutRecovery,
   noRuntimeOverrideSentence,
 } from "../domain/browserDeadline.js";
 import { AnalysisCancelledError } from "../domain/analysisErrorCore.js";
@@ -17,7 +18,7 @@ import { urlDeclaresQueryOrFragment } from "../domain/urlComponents.js";
 import { safeParseJson } from "../domain/safeJson.js";
 import { WEB_RUNTIME_LIMITS } from "../domain/webRuntime.js";
 import type { CdpConnection } from "./CdpConnection.js";
-import { recordValue } from "./CdpCaptureValues.js";
+import { CdpMalformedReply } from "./protocol/CdpCommands.js";
 import {
   parseCdpDiscoveryTargets,
   type CdpDiscoveryTarget,
@@ -32,7 +33,7 @@ const endpointVersionSchema = z.object({
   webSocketDebuggerUrl: z.string().min(1),
 });
 
-/** Per-response bounds for loopback CDP discovery documents. There is no runtime override. */
+/** Default per-response bounds for loopback CDP discovery documents. The byte budget has no runtime override. */
 const CDP_DISCOVERY_RESPONSE_LIMITS = {
   bytes: 8 * 1024 * 1024,
   timeoutMs: CDP_DISCOVERY_RESPONSE_TIMEOUT_MS,
@@ -48,17 +49,15 @@ const discoveryTimeout = (
   timeoutMs: number,
   phase: "response" | "browser-socket",
 ): BrowserObservationError => {
-  const subject =
-    phase === "response"
-      ? `CDP discovery response exceeded its ${String(timeoutMs)} ms deadline.`
-      : `CDP browser-socket discovery exceeded its ${String(timeoutMs)} ms deadline.`;
-  const fixed = noRuntimeOverrideSentence(
-    `${discoveryBudget(phase)} and the ${String(timeoutMs)} ms discovery deadline stay fixed.`,
-    cdpCommandTimeoutUnrelatedControl(operation),
+  const recovery = cdpDiscoveryTimeoutRecovery(
+    operation,
+    timeoutMs,
+    phase,
+    discoveryBudget(phase),
   );
   return new BrowserObservationError(operation, "timeout", {
-    detail: `${subject} ${fixed}`,
-    remediationAction: fixed,
+    detail: recovery.userMessage,
+    remediationAction: recovery.remediationAction,
   });
 };
 
@@ -66,14 +65,6 @@ interface CdpDiscoveryResponseLimits {
   readonly bytes: number;
   readonly timeoutMs: number;
 }
-
-const browserSocketVersionSchema = z.object({
-  protocolVersion: z.string().min(1),
-  product: z.string().min(1),
-  revision: z.string(),
-  userAgent: z.string(),
-  jsVersion: z.string(),
-});
 
 /** Validated direct CDP WebSocket bound to one discovered page target. */
 interface CdpPageWebSocketEndpoint {
@@ -116,16 +107,23 @@ export const discoverCdpEndpoint = async (
   endpoint: string,
   operation: BrowserObservationOperation,
   signal?: AbortSignal,
+  timeoutMs: number = CDP_DISCOVERY_RESPONSE_LIMITS.timeoutMs,
 ): Promise<CdpEndpointDiscovery> => {
+  const limits: CdpDiscoveryResponseLimits = {
+    bytes: CDP_DISCOVERY_RESPONSE_LIMITS.bytes,
+    timeoutMs,
+  };
   const versionInput = await readCdpJson(
     new URL("/json/version", endpoint),
     operation,
     signal,
+    limits,
   );
   const targetsInput = await readCdpJson(
     new URL("/json/list", endpoint),
     operation,
     signal,
+    limits,
   );
   const version = parseCdpEndpointValue(
     endpointVersionSchema,
@@ -228,25 +226,16 @@ export const discoverCdpBrowserSocket = async (
   operation: BrowserObservationOperation,
   signal?: AbortSignal,
 ): Promise<CdpEndpointDiscovery> => {
-  const versionInput = await connection.send(
-    "Browser.getVersion",
-    {},
-    undefined,
-    signal,
+  const version = await discoveryReply(
+    connection.send("Browser.getVersion", {}, undefined, signal),
+    operation,
   );
-  const targetsInput = await connection.send(
-    "Target.getTargets",
-    {},
-    undefined,
-    signal,
-  );
-  const version = parseCdpEndpointValue(
-    browserSocketVersionSchema,
-    versionInput,
+  const { targetInfos } = await discoveryReply(
+    connection.send("Target.getTargets", {}, undefined, signal),
     operation,
   );
   const { targets, limitations, ambiguousTargetIds } = parseCdpDiscoveryTargets(
-    recordValue(targetsInput)?.targetInfos,
+    targetInfos,
     operation,
     "browser-socket",
   );
@@ -269,6 +258,25 @@ export const discoverCdpBrowserSocket = async (
       attached: target.attached,
     })),
   };
+};
+
+/**
+ * Discovery answers the same question over HTTP and over a browser socket, so
+ * a malformed discovery reply is an invalid endpoint response on both paths.
+ */
+const discoveryReply = async <Reply>(
+  reply: Promise<Reply>,
+  operation: BrowserObservationOperation,
+): Promise<Reply> => {
+  try {
+    return await reply;
+  } catch (cause: unknown) {
+    if (!(cause instanceof CdpMalformedReply)) throw cause;
+    throw new BrowserObservationError(operation, "invalid_endpoint_response", {
+      cause,
+      ...(cause.detail === undefined ? {} : { detail: cause.detail }),
+    });
+  }
 };
 
 const sanitizeTargetTitle = (value: string, targetUrl: string): string => {

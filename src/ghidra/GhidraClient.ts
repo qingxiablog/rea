@@ -4,6 +4,9 @@ import {
   type FileSnapshotPartialObservation,
 } from "../domain/fileSnapshotObservation.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
+import { rm } from "node:fs/promises";
+import { join } from "node:path";
+import { z } from "zod";
 import type { Stats } from "node:fs";
 import type { FileHandle } from "node:fs/promises";
 import type { Socket } from "node:net";
@@ -12,6 +15,7 @@ import type { ProgressReporter } from "../application/ProgressReporter.js";
 import { AnalysisCancelledError } from "../domain/analysisErrorCore.js";
 import { AnalysisError } from "../domain/analysisErrorBase.js";
 import type { JsonValue } from "../domain/jsonValue.js";
+import type { NativeValueFlowLimits } from "../domain/native/nativeValueFlow.js";
 import { ProviderCleanupError } from "../domain/providerCleanupError.js";
 import {
   providerRetryAction,
@@ -25,7 +29,10 @@ import {
   type LinuxCgroupMemoryState,
 } from "../process/LinuxCgroupMemory.js";
 import { PendingOperations } from "../process/PendingOperations.js";
-import { DecodedNdjsonLineBuffer } from "../process/DecodedNdjsonLineBuffer.js";
+import {
+  Utf8NdjsonLineBuffer,
+  Utf8NdjsonDecodingError,
+} from "../process/Utf8NdjsonLineBuffer.js";
 import { ABORTED, waitForAbortable } from "../process/AbortablePromise.js";
 import {
   SharedStartupAttempt,
@@ -53,7 +60,6 @@ import {
   createGhidraDiagnostics,
   ghidraDiagnosticStream,
   ghidraFailureOutput,
-  GHIDRA_JVM_OOME_MARKER,
   GHIDRA_PROCESS_DIAGNOSTIC_BYTES,
   type GhidraDiagnosticsScope,
 } from "./GhidraDiagnostics.js";
@@ -110,8 +116,18 @@ import {
 import { GhidraWire } from "./GhidraClientWire.js";
 import { completeGhidraStartupHandshake } from "./GhidraClientStartup.js";
 import { ghidraSessionRoot } from "./GhidraSessionRoot.js";
+import {
+  GhidraCheckpoint,
+  type GhidraPackedProgram,
+} from "./GhidraCheckpoint.js";
 
 const SHUTDOWN_TIMEOUT_MS = 10_000;
+/**
+ * Bound for draining launcher output into failure evidence. A failed startup
+ * gets it as its finalize budget, separate from the startup budget it may
+ * have exhausted.
+ */
+const OUTPUT_DRAIN_MS = 1_000;
 const SESSION_ROOT = ghidraSessionRoot();
 
 type GhidraStartupAttempt = SharedStartupAttempt<GhidraStartResult>;
@@ -142,6 +158,11 @@ export class GhidraClient {
   #snapshotPath: string | undefined;
   #memoryCgroupBaseline: LinuxCgroupMemoryState | undefined;
   readonly #fileResources = new ArtifactResourceScope();
+  readonly #checkpoint: GhidraCheckpoint | undefined;
+  #checkpointStaging:
+    | { readonly path: string; readonly disposition: "publish" | "discard" }
+    | undefined;
+  #checkpointRestore: GhidraPackedProgram | undefined;
   readonly #cleanupFailures = new Set<AnalysisError>();
   #targetAdmission: JsonValue | undefined;
   #token: string | undefined;
@@ -174,10 +195,23 @@ export class GhidraClient {
       }),
     protocolFailure: (message, cause) => this.#abortProtocol(message, cause),
   });
-  readonly #responseLines = new DecodedNdjsonLineBuffer();
-  readonly #onSocketData = (chunk: string): void => {
-    for (const line of this.#responseLines.push(chunk))
-      this.#responseRouter.route(line);
+  readonly #responseLines = new Utf8NdjsonLineBuffer();
+  readonly #onSocketData = (chunk: Buffer): void => {
+    try {
+      for (const line of this.#responseLines.push(chunk))
+        this.#responseRouter.route(line);
+    } catch (cause: unknown) {
+      if (!(cause instanceof Utf8NdjsonDecodingError)) throw cause;
+      this.#abortProtocol("Ghidra bridge response is not valid UTF-8", cause);
+    }
+  };
+  readonly #onSocketEnd = (): void => {
+    try {
+      this.#responseLines.finish();
+    } catch (cause: unknown) {
+      if (!(cause instanceof Utf8NdjsonDecodingError)) throw cause;
+      this.#abortProtocol("Ghidra bridge response is not valid UTF-8", cause);
+    }
   };
   readonly #onSocketError = (): void => {
     this.#failAll(this.#failure("process", "Ghidra bridge socket failed"));
@@ -187,6 +221,10 @@ export class GhidraClient {
       this.#failAll(this.#failure("process", "Ghidra bridge socket closed"));
   };
   constructor(options: GhidraClientOptions) {
+    this.#checkpoint =
+      options.checkpoint === undefined
+        ? undefined
+        : new GhidraCheckpoint(options.checkpoint, this.#fileResources);
     this.#options = {
       ...options,
       startupTimeoutMs:
@@ -384,6 +422,8 @@ export class GhidraClient {
       readonly signal?: AbortSignal;
       readonly progress?: ProgressReporter;
       readonly decompileTimeoutSeconds?: number | null;
+      readonly decompileMaxPayloadMiB?: number | null;
+      readonly valueFlowLimits?: NativeValueFlowLimits;
     } = {},
   ): Promise<Result<JsonValue, GhidraSessionError>> {
     const started = await this.start(options.signal, options.progress);
@@ -407,6 +447,8 @@ export class GhidraClient {
     options: {
       readonly signal?: AbortSignal;
       readonly decompileTimeoutSeconds?: number | null;
+      readonly decompileMaxPayloadMiB?: number | null;
+      readonly valueFlowLimits?: NativeValueFlowLimits;
     },
   ): Promise<Result<JsonValue, GhidraSessionError>> {
     const pattern =
@@ -429,6 +471,12 @@ export class GhidraClient {
         ...(options.decompileTimeoutSeconds === undefined
           ? {}
           : { decompileTimeoutSeconds: options.decompileTimeoutSeconds }),
+        ...(options.valueFlowLimits === undefined
+          ? {}
+          : { valueFlowLimits: options.valueFlowLimits }),
+        ...(options.decompileMaxPayloadMiB === undefined
+          ? {}
+          : { decompileMaxPayloadMiB: options.decompileMaxPayloadMiB }),
       },
     );
   }
@@ -723,6 +771,13 @@ export class GhidraClient {
     }
   }
 
+  /** Verified source after startup: null for initial checkpointed analysis; undefined if disabled or unconfirmed. */
+  checkpointRestore(): GhidraPackedProgram | null | undefined {
+    if (this.#checkpoint === undefined || !this.#startupSucceeded())
+      return undefined;
+    return this.#checkpointRestore ?? null;
+  }
+
   /** Read completion from the current attempt; no independent readiness flag. */
   #startupSucceeded(): boolean {
     const startup = this.#startupAttempt?.settlement;
@@ -751,6 +806,7 @@ export class GhidraClient {
           ? (cause.cleanup?.resources ?? [])
           : []),
         ...this.#fileResources.cleanupResources,
+        ...(this.#checkpoint?.cleanupResources ?? []),
         ...[this.#runtimeRoot, this.#socketRoot].flatMap((root) =>
           root === undefined ? [] : [root.path],
         ),
@@ -768,7 +824,11 @@ export class GhidraClient {
     primary: GhidraSessionError,
     deadline?: ProviderStartupDeadline,
   ): Promise<GhidraStartResult> {
-    await this.#drainOutputBounded(deadline?.signal);
+    const finalization = deadline?.finalize();
+    await this.#drainOutputBounded(
+      finalization?.signal,
+      finalization?.deadline.remainingMs(),
+    );
     const refreshed = this.#failure(
       primary.kind,
       primary.message,
@@ -827,6 +887,7 @@ export class GhidraClient {
         return [
           ...(client.#process === undefined ? [] : ["ghidra-process"]),
           ...client.#fileResources.cleanupResources,
+          ...(client.#checkpoint?.cleanupResources ?? []),
           ...[client.#runtimeRoot, client.#socketRoot].flatMap((root) =>
             root === undefined ? [] : [root.path],
           ),
@@ -884,6 +945,7 @@ export class GhidraClient {
     const deadline = new ProviderStartupDeadline(
       this.#options.readStartupTimeoutMs?.() ?? this.#options.startupTimeoutMs,
       signal,
+      { finalizeMs: OUTPUT_DRAIN_MS },
     );
     try {
       const result = await this.#startWithin(deadline);
@@ -906,13 +968,35 @@ export class GhidraClient {
       this.#socket !== undefined ||
       this.#runtimeRoot !== undefined ||
       this.#socketRoot !== undefined ||
-      this.#fileResources.hasPending
+      this.#fileResources.hasPending ||
+      this.#checkpoint?.hasResources === true
     );
   }
 
   async #startWithin(
     deadline: ProviderStartupDeadline,
   ): Promise<GhidraStartResult> {
+    let packedProgram: GhidraPackedProgram | undefined;
+    try {
+      packedProgram = await this.#checkpoint?.acquire(
+        this.#options.runId ?? randomUUID(),
+        deadline.signal,
+      );
+      this.#checkpointRestore = packedProgram;
+    } catch (cause: unknown) {
+      return this.#startupFailure(
+        deadline.signal.aborted
+          ? this.#interruptionFailure(deadline, cause)
+          : this.#failure(
+              "checkpoint",
+              cause instanceof Error
+                ? cause.message
+                : "Ghidra checkpoint admission failed",
+              cause,
+            ),
+        deadline,
+      );
+    }
     try {
       this.#runtimeRoot = await PrivateRuntimeRoot.create({
         parent: SESSION_ROOT,
@@ -920,8 +1004,9 @@ export class GhidraClient {
         platform: this.#options.platform,
       });
     } catch (cause: unknown) {
-      return err(
+      return this.#startupFailure(
         this.#failure("start", "Ghidra runtime root creation failed", cause),
+        deadline,
       );
     }
     if (deadline.signal.aborted) return this.#startupInterrupted(deadline);
@@ -990,6 +1075,7 @@ export class GhidraClient {
           targetSha256: this.#options.targetSha256,
           providerVersion: this.#options.providerVersion,
           profileDigest: this.#options.profileDigest,
+          ...(packedProgram === undefined ? {} : { packedProgram }),
         },
         { signal: deadline.signal, resourceScope: this.#fileResources },
       )
@@ -1005,7 +1091,7 @@ export class GhidraClient {
         this.#launch = partialLaunch;
         this.#process = new ProviderProcessSupervisor(partialLaunch, {
           maxDiagnosticBytes: GHIDRA_PROCESS_DIAGNOSTIC_BYTES,
-          outputToken: GHIDRA_JVM_OOME_MARKER,
+          runtime: "jvm",
           onDiagnostic: (event) => this.#onProcessDiagnostic(event),
         });
         this.#startupOutputCheckpoint = this.#process.checkpointOutput();
@@ -1029,7 +1115,7 @@ export class GhidraClient {
     this.#launch = launched.value;
     this.#process = new ProviderProcessSupervisor(launched.value, {
       maxDiagnosticBytes: GHIDRA_PROCESS_DIAGNOSTIC_BYTES,
-      outputToken: GHIDRA_JVM_OOME_MARKER,
+      runtime: "jvm",
       onDiagnostic: (event) => this.#onProcessDiagnostic(event),
     });
     this.#startupOutputCheckpoint = this.#process.checkpointOutput();
@@ -1048,9 +1134,105 @@ export class GhidraClient {
       );
     }
     if (deadline.signal.aborted) return this.#startupInterrupted(deadline);
+    if (this.#checkpoint !== undefined && packedProgram === undefined) {
+      try {
+        await this.#saveCheckpoint(true, deadline.signal);
+      } catch (cause: unknown) {
+        return this.#startupFailure(
+          deadline.signal.aborted
+            ? this.#interruptionFailure(deadline, cause)
+            : this.#failure(
+                "checkpoint",
+                "Initial Ghidra checkpoint could not be saved; check REA_GHIDRA_CHECKPOINT_DIR and reopen the target",
+                cause,
+              ),
+          deadline,
+        );
+      }
+    }
     this.#startupOutputCheckpoint = undefined;
     this.#requestQueue.reopen();
     return completed;
+  }
+
+  /** Save once at startup and after changes, retaining a failed publication for retry. */
+  async #saveCheckpoint(force: boolean, signal?: AbortSignal): Promise<void> {
+    const owner = this.#checkpoint;
+    const runtime = this.#runtimeRoot;
+    if (owner === undefined || runtime === undefined) return;
+    await this.#finishCheckpointStaging(signal);
+    const path = join(runtime.path, `checkpoint-${randomUUID()}.gzf`);
+    const saved = await this.#wire.request(
+      "checkpoint_program",
+      { path, force },
+      signal === undefined ? {} : { signal },
+    );
+    if (!saved.ok) {
+      if (saved.error.kind === "remote")
+        return this.#discardCheckpoint(path, saved.error, signal);
+      throw saved.error;
+    }
+    const parsed = z
+      .discriminatedUnion("saved", [
+        z.object({ saved: z.literal(false) }).strict(),
+        z.object({ saved: z.literal(true), path: z.literal(path) }).strict(),
+      ])
+      .safeParse(saved.value);
+    if (!parsed.success)
+      return this.#discardCheckpoint(
+        path,
+        this.#failure(
+          "protocol",
+          "Ghidra checkpoint acknowledgement is invalid",
+          parsed.error,
+        ),
+        signal,
+      );
+    if (!parsed.data.saved) return;
+    this.#checkpointStaging = { path, disposition: "publish" };
+    await this.#finishCheckpointStaging(signal);
+  }
+
+  /** An acknowledged failed export is owned but is not a valid checkpoint. */
+  async #discardCheckpoint(
+    path: string,
+    failure: GhidraSessionError,
+    signal?: AbortSignal,
+  ): Promise<never> {
+    this.#checkpointStaging = { path, disposition: "discard" };
+    try {
+      await this.#finishCheckpointStaging(signal);
+    } catch (cause: unknown) {
+      const cleanup = this.#retainCleanupFailure(
+        new ProviderCleanupError(
+          "ghidra",
+          [path],
+          {
+            reason:
+              "A failed Ghidra checkpoint export left a partial file; close the target to retry its cleanup before another save.",
+            diagnostics: this.#diagnostics(),
+          },
+          { cause },
+        ),
+      );
+      throw failure.withCleanupFailure(cleanup);
+    }
+    throw failure;
+  }
+
+  async #finishCheckpointStaging(signal?: AbortSignal): Promise<void> {
+    const staged = this.#checkpointStaging;
+    if (staged === undefined) return;
+    if (staged.disposition === "publish") {
+      if (this.#checkpoint === undefined)
+        throw this.#failure(
+          "protocol",
+          "Checkpoint publication owner is missing",
+        );
+      await this.#checkpoint.publish(staged.path, signal);
+    }
+    await rm(staged.path, { force: true });
+    this.#checkpointStaging = undefined;
   }
 
   async #connectAndHandshake(
@@ -1101,6 +1283,7 @@ export class GhidraClient {
       startupTimeoutMs: deadline.timeoutMs,
       handlers: {
         data: this.#onSocketData,
+        end: this.#onSocketEnd,
         error: this.#onSocketError,
         close: this.#onSocketClose,
       },
@@ -1153,7 +1336,11 @@ export class GhidraClient {
       await starting?.promise.catch(() => undefined);
       await this.#cleanup(forceStop);
     } finally {
-      if (this.#startupAttempt === starting) this.#startupAttempt = undefined;
+      if (
+        this.#startupAttempt === starting &&
+        (forceStop || this.#socket === undefined || this.#socket.destroyed)
+      )
+        this.#startupAttempt = undefined;
       this.#closePromise = undefined;
     }
   }
@@ -1165,6 +1352,20 @@ export class GhidraClient {
       this.#requestQueue.failQueued(
         this.#failure("process", "Ghidra session closed"),
       );
+      if (
+        !forceStop &&
+        this.#startupSucceeded() &&
+        this.#checkpoint !== undefined &&
+        this.#socket !== undefined &&
+        !this.#socket.destroyed
+      ) {
+        try {
+          await this.#saveCheckpoint(false);
+        } catch (cause: unknown) {
+          this.#requestQueue.reopen();
+          throw cause;
+        }
+      }
       const socket = this.#socket;
       if (!forceStop && socket !== undefined && !socket.destroyed) {
         const shutdown = await this.#wire
@@ -1219,6 +1420,7 @@ export class GhidraClient {
       this.#lastDiagnostics = this.#diagnostics();
       this.#process = undefined;
       this.#launch = undefined;
+      await this.#checkpoint?.close();
       await this.#fileResources.retryCleanup();
       try {
         await this.#removeRuntimeRoots();
@@ -1227,6 +1429,8 @@ export class GhidraClient {
         else throw cause;
       }
       this.#snapshotPath = undefined;
+      this.#checkpointStaging = undefined;
+      this.#checkpointRestore = undefined;
       this.#endpointPath = undefined;
       this.#token = undefined;
       this.#runId = undefined;
@@ -1324,7 +1528,9 @@ export class GhidraClient {
   }
 
   #abortProtocol(message: string, cause?: Error): void {
-    this.#failAll(this.#failure("protocol", message, cause));
+    const failure = this.#failure("protocol", message, cause);
+    this.#requestQueue.failQueued(failure);
+    this.#failAll(failure);
     this.#socket?.destroy();
   }
 
@@ -1401,32 +1607,39 @@ export class GhidraClient {
       scoped === undefined
         ? undefined
         : ghidraFailureOutput(scoped, this.#token, this.#outputDrainIncomplete);
-    return createGhidraDiagnostics({
-      scope,
-      targetPath: this.#options.targetPath,
-      targetSha256: this.#options.targetSha256,
-      ...(this.#targetAdmission === undefined
+    return {
+      ...createGhidraDiagnostics({
+        scope,
+        targetPath: this.#options.targetPath,
+        targetSha256: this.#options.targetSha256,
+        ...(this.#targetAdmission === undefined
+          ? {}
+          : { targetAdmission: this.#targetAdmission }),
+        transport: this.#options.transport,
+        providerVersion: this.#options.providerVersion,
+        profileDigest: this.#options.profileDigest,
+        ...(this.#runId === undefined ? {} : { runId: this.#runId }),
+        ...(this.#runtimeRoot === undefined
+          ? {}
+          : { runtimeRoot: this.#runtimeRoot.path }),
+        ...(this.#socketRoot === undefined
+          ? {}
+          : { socketRoot: this.#socketRoot.path }),
+        ...(this.#endpointPath === undefined
+          ? {}
+          : { endpointPath: this.#endpointPath }),
+        ...(this.#launch === undefined ? {} : { launch: this.#launch }),
+        ...(snapshot === undefined ? {} : { snapshot }),
+        ...(this.#token === undefined ? {} : { token: this.#token }),
+        previous: this.#lastDiagnostics,
+        ...(failureOutput === undefined
+          ? {}
+          : { failure_output: failureOutput }),
+      }),
+      ...(this.#checkpoint === undefined
         ? {}
-        : { targetAdmission: this.#targetAdmission }),
-      transport: this.#options.transport,
-      providerVersion: this.#options.providerVersion,
-      profileDigest: this.#options.profileDigest,
-      ...(this.#runId === undefined ? {} : { runId: this.#runId }),
-      ...(this.#runtimeRoot === undefined
-        ? {}
-        : { runtimeRoot: this.#runtimeRoot.path }),
-      ...(this.#socketRoot === undefined
-        ? {}
-        : { socketRoot: this.#socketRoot.path }),
-      ...(this.#endpointPath === undefined
-        ? {}
-        : { endpointPath: this.#endpointPath }),
-      ...(this.#launch === undefined ? {} : { launch: this.#launch }),
-      ...(snapshot === undefined ? {} : { snapshot }),
-      ...(this.#token === undefined ? {} : { token: this.#token }),
-      previous: this.#lastDiagnostics,
-      ...(failureOutput === undefined ? {} : { failure_output: failureOutput }),
-    });
+        : { checkpoint: this.#checkpoint.observation }),
+    };
   }
 
   #refreshProcessFailure(
@@ -1484,19 +1697,24 @@ export class GhidraClient {
     });
   }
 
-  #drainOutputBounded(signal?: AbortSignal): Promise<boolean> {
+  #drainOutputBounded(
+    signal?: AbortSignal,
+    budgetMs = OUTPUT_DRAIN_MS,
+  ): Promise<boolean> {
     if (this.#outputDrainPromise !== undefined) return this.#outputDrainPromise;
     const process = this.#process;
     if (process === undefined) return Promise.resolve(true);
-    const pending = process.waitForOutputClose(1_000, signal).then((closed) => {
-      if (this.#process !== process) return;
-      if (!closed) this.#outputDrainIncomplete = true;
-      const snapshot = process.snapshot();
-      this.#processSnapshot = this.#outputDrainIncomplete
-        ? { ...snapshot, diagnosticTruncated: true, outputIncomplete: true }
-        : snapshot;
-      return closed;
-    });
+    const pending = process
+      .waitForOutputClose(budgetMs, signal)
+      .then((closed) => {
+        if (this.#process !== process) return;
+        if (!closed) this.#outputDrainIncomplete = true;
+        const snapshot = process.snapshot();
+        this.#processSnapshot = this.#outputDrainIncomplete
+          ? { ...snapshot, diagnosticTruncated: true, outputIncomplete: true }
+          : snapshot;
+        return closed;
+      });
     this.#outputDrainPromise = pending.then((closed) => closed ?? false);
     return this.#outputDrainPromise;
   }

@@ -1,3 +1,13 @@
+import { resolveGhidraCheckpoint } from "./GhidraCheckpoint.js";
+import {
+  checkpointCapabilities,
+  CAPABILITIES,
+  existingProjectCapabilities,
+  EXISTING_PROJECT_WINDOWS_REMEDIATION,
+  EXISTING_PROJECT_WINDOWS_UNAVAILABLE,
+  windowsP0Capabilities,
+  WINDOWS_P0_NATIVE_PE_ARCHITECTURES,
+} from "./GhidraProviderCapabilities.js";
 import {
   existingGhidraAnalysisProfile,
   ghidraPinnedLanguage,
@@ -58,7 +68,11 @@ import {
   type GhidraInstallationHost,
   type GhidraInstallationInspection,
 } from "./GhidraInstallation.js";
-import { AnalysisCancelledError } from "../domain/analysisErrorCore.js";
+import {
+  AnalysisCancelledError,
+  cancelledBy,
+  carriedReason,
+} from "../domain/analysisErrorCore.js";
 import { resolveGhidraAnalysisSeeds } from "./GhidraAnalysisSeeds.js";
 import {
   admitGhidraLanguageOverride,
@@ -70,14 +84,6 @@ import {
   isGhidraPspTarget,
 } from "./GhidraPspProfile.js";
 import { resolveGhidraExtensions } from "./extensions/GhidraExtensions.js";
-import {
-  CAPABILITIES,
-  existingProjectCapabilities,
-  EXISTING_PROJECT_WINDOWS_REMEDIATION,
-  EXISTING_PROJECT_WINDOWS_UNAVAILABLE,
-  windowsP0Capabilities,
-  WINDOWS_P0_NATIVE_PE_ARCHITECTURES,
-} from "./GhidraProviderCapabilities.js";
 import { GHIDRA_PROVIDER_IDENTITY } from "./GhidraProviderMetadata.js";
 import {
   createGhidraProviderClient,
@@ -163,7 +169,9 @@ export class GhidraProvider implements AnalysisProviderCandidate {
       ? existingProjectCapabilities(platform)
       : platform === "win32"
         ? windowsP0Capabilities()
-        : CAPABILITIES;
+        : this.config.ghidraCheckpointDirectory === undefined
+          ? CAPABILITIES
+          : checkpointCapabilities();
   }
 
   async inspectAvailability(
@@ -196,8 +204,7 @@ export class GhidraProvider implements AnalysisProviderCandidate {
         : undefined;
     const availability = this.#availability(installation, readiness);
     if (availability.status === "available" && signal.aborted)
-      throw new AnalysisCancelledError("binary_session", {
-        cause: signal.reason,
+      throw cancelledBy("binary_session", signal, {
         diagnostics: availability.diagnostics,
       });
     return {
@@ -206,7 +213,9 @@ export class GhidraProvider implements AnalysisProviderCandidate {
         this.config.ghidraExistingProject !== undefined
           ? existingProjectCapabilities(installation.platform)
           : readiness === undefined
-            ? CAPABILITIES
+            ? this.config.ghidraCheckpointDirectory === undefined
+              ? CAPABILITIES
+              : checkpointCapabilities()
             : windowsP0Capabilities(readiness),
     };
   }
@@ -385,8 +394,7 @@ export class GhidraProvider implements AnalysisProviderCandidate {
           );
         if (result.ok && signal.aborted)
           return err(
-            new AnalysisCancelledError("open_binary", {
-              cause: signal.reason,
+            cancelledBy("open_binary", signal, {
               diagnostics: {
                 completed_profile_digest: result.value.profile?.digest ?? null,
               },
@@ -490,30 +498,82 @@ export class GhidraProvider implements AnalysisProviderCandidate {
     );
     if (!extensions.ok) return extensions;
     if (options?.signal?.aborted === true)
-      return err(
-        new AnalysisCancelledError("open_binary", {
-          cause: options.signal.reason,
-        }),
-      );
+      return err(cancelledBy("open_binary", options.signal));
     const seeds = await resolveGhidraAnalysisSeeds(
       this.config.ghidraSeedFile,
       this.#inspectionResources,
       options?.signal,
     );
     if (!seeds.ok) return seeds;
-    if (extensions.value.length === 0 && seeds.value === undefined)
+    if (
+      extensions.value.length === 0 &&
+      seeds.value === undefined &&
+      this.config.ghidraCheckpointDirectory === undefined
+    )
       return resolved;
+    const baseProfile = createAnalysisProfile(resolved.value.profile.provider, {
+      ...resolved.value.profile.parameters,
+      ...(extensions.value.length === 0
+        ? {}
+        : { analysis_extensions: jsonValueSchema.parse(extensions.value) }),
+      ...(seeds.value === undefined
+        ? {}
+        : { analysis_seeds: jsonValueSchema.parse(seeds.value) }),
+    });
+    const checkpointDirectory = this.config.ghidraCheckpointDirectory;
+    if (
+      checkpointDirectory !== undefined &&
+      (installation.platform === "win32" ||
+        target.kind !== "executable" ||
+        !(
+          target.format === "elf" ||
+          target.format === "pe" ||
+          isMachOFormat(target.format)
+        ) ||
+        ghidraPinnedLanguage(target) !== undefined ||
+        extensions.value.length !== 0 ||
+        baseProfile.parameters.loader !== "auto-from-header" ||
+        baseProfile.parameters.psp_extension !== undefined ||
+        seeds.value !== undefined ||
+        this.config.ghidraLanguageOverride !== undefined ||
+        this.config.ghidraDisabledAnalyzers !== undefined)
+    )
+      return err(
+        new ConfigurationError(
+          "Ghidra checkpoints currently support stock ELF/PE/Mach-O imports on Linux/macOS",
+          {
+            settings: [
+              {
+                setting: "REA_GHIDRA_CHECKPOINT_DIR",
+                constraint:
+                  "Select a stock native import on Linux/macOS, or unset this setting for the existing ephemeral workflow.",
+              },
+            ],
+          },
+        ),
+      );
+    const checkpoint =
+      checkpointDirectory === undefined
+        ? undefined
+        : await resolveGhidraCheckpoint(
+            checkpointDirectory,
+            target.sha256,
+            baseProfile,
+            this.#inspectionResources,
+            options?.signal,
+          );
     return ok({
       ...resolved.value,
-      profile: createAnalysisProfile(resolved.value.profile.provider, {
-        ...resolved.value.profile.parameters,
-        ...(extensions.value.length === 0
-          ? {}
-          : { analysis_extensions: jsonValueSchema.parse(extensions.value) }),
-        ...(seeds.value === undefined
-          ? {}
-          : { analysis_seeds: jsonValueSchema.parse(seeds.value) }),
-      }),
+      ...(checkpoint === undefined
+        ? {}
+        : { refreshAfterRetirement: true as const }),
+      profile:
+        checkpoint === undefined
+          ? baseProfile
+          : createAnalysisProfile(baseProfile.provider, {
+              ...baseProfile.parameters,
+              owned_checkpoint: jsonValueSchema.parse(checkpoint),
+            }),
     });
   }
 
@@ -560,10 +620,7 @@ export class GhidraProvider implements AnalysisProviderCandidate {
       callerSignal === undefined
         ? this.#lifetime.signal
         : AbortSignal.any([callerSignal, this.#lifetime.signal]);
-    if (signal.aborted)
-      throw new AnalysisCancelledError("ghidra:inspection", {
-        cause: signal.reason,
-      });
+    if (signal.aborted) throw cancelledBy("ghidra:inspection", signal);
     const work = Promise.resolve().then(() => operation(signal));
     this.#inspectionWork.add(work);
     try {
@@ -578,16 +635,14 @@ export class GhidraProvider implements AnalysisProviderCandidate {
     operation: string,
     scope?: ProviderInspectionScope,
   ): Promise<GhidraInstallationInspection> {
-    if (callerSignal?.aborted)
-      throw new AnalysisCancelledError(operation, {
-        cause: callerSignal.reason,
-      });
+    if (callerSignal?.aborted) throw cancelledBy(operation, callerSignal);
     if (scope?.active) {
       const observed = this.#observations.get(scope);
       if (observed?.lifetime === this.#lifetime.signal)
         return observed.installation;
     }
     let attempt = this.#inspectionAttempt;
+    const draining = attempt?.signal.aborted === true;
     if (attempt === undefined) {
       attempt = new SharedStartupAttempt(
         (signal) =>
@@ -608,22 +663,24 @@ export class GhidraProvider implements AnalysisProviderCandidate {
       );
       const owned = attempt;
       this.#inspectionAttempt = owned;
-      void owned.promise.then(
-        () => {
-          if (this.#inspectionAttempt === owned)
-            this.#inspectionAttempt = undefined;
-        },
-        () => {
-          if (this.#inspectionAttempt === owned)
-            this.#inspectionAttempt = undefined;
-        },
-      );
+      const clearInspection = (): void => {
+        if (this.#inspectionAttempt === owned)
+          this.#inspectionAttempt = undefined;
+      };
+      void owned.promise.then(clearInspection, clearInspection);
     }
     const waited = await attempt.wait(callerSignal);
     if (waited.status === "cancelled")
-      throw new AnalysisCancelledError(operation, {
-        cause: callerSignal?.reason,
-      });
+      throw cancelledBy(operation, carriedReason(waited.reason));
+    if (
+      draining &&
+      !callerSignal?.aborted &&
+      !waited.value.ok &&
+      waited.value.error instanceof AnalysisCancelledError &&
+      !waited.value.error.cleanupIncomplete &&
+      waited.value.error.cause === attempt.signal.reason
+    )
+      return this.#inspectInstallation(callerSignal, operation, scope);
     if (!waited.value.ok)
       throw analysisClientFailureForOperation(
         waited.value.error,
@@ -634,12 +691,13 @@ export class GhidraProvider implements AnalysisProviderCandidate {
       waited.value.value.status === "available" &&
       (callerSignal?.aborted || attempt.signal.aborted)
     )
-      throw new AnalysisCancelledError(operation, {
-        cause: callerSignal?.aborted
-          ? callerSignal.reason
-          : attempt.signal.reason,
-        diagnostics: ghidraInstallationDiagnostics(waited.value.value),
-      });
+      throw cancelledBy(
+        operation,
+        carriedReason(
+          callerSignal?.aborted ? callerSignal.reason : attempt.signal.reason,
+        ),
+        { diagnostics: ghidraInstallationDiagnostics(waited.value.value) },
+      );
     if (scope?.active && !callerSignal?.aborted && !attempt.signal.aborted)
       this.#observations.set(scope, {
         lifetime: this.#lifetime.signal,
