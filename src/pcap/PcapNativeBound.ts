@@ -2,6 +2,7 @@ import { BOUNDED_PRODUCER_LIMITS } from "../domain/producerResourceLimits.js";
 import { selectArtifactCommandPath } from "../process/ArtifactCommandPath.js";
 import {
   pcapCaptureHostSupported,
+  PCAP_CAPTURE_HOST_REMEDIATION,
   PCAP_CAPTURE_UNSUPPORTED_HOST_REASON,
 } from "../domain/pcap/pcapAnalysis.js";
 import { access, stat } from "node:fs/promises";
@@ -12,18 +13,40 @@ import {
   type AnalysisCapturedOutput,
 } from "../domain/analysisErrorBase.js";
 import {
-  AnalysisCancelledError,
   AnalysisCapabilityUnavailableError,
   AnalysisOutputError,
+  cancelledBy,
 } from "../domain/analysisErrorCore.js";
 import type { ArtifactAnalysisResources } from "../process/ArtifactAnalysisResources.js";
 import { prlimitCeilingArguments } from "../process/LinuxResourceLimits.js";
 import type { runPcapCommand } from "./PcapCommand.js";
 import type { ArtifactCommandPath } from "../process/ArtifactCommandPath.js";
+import { errorMessage } from "../kernel/errorMessage.js";
 
 const PRLIMIT_COMMAND_ENV = "REA_TSHARK_PRLIMIT_COMMAND";
 /** Repair for an unusable selected capture limiter; readiness and admission share it. */
 export const PCAP_LIMITER_REMEDIATION = `Check that ${PRLIMIT_COMMAND_ENV} (default /usr/bin/prlimit) names an absolute, executable util-linux prlimit.`;
+/**
+ * Capture summaries need this host before anything else: no tool selection
+ * or setting can make an unsupported host enforce the native bound, so the
+ * host is checked before tshark is resolved.
+ */
+export const pcapCaptureHostRefusal = (
+  platform: NodeJS.Platform,
+  operation: "inspect_pcap_client" | "inspect_pcap_capture",
+): AnalysisCapabilityUnavailableError | undefined =>
+  pcapCaptureHostSupported(platform)
+    ? undefined
+    : new AnalysisCapabilityUnavailableError(
+        "pcap",
+        operation,
+        PCAP_CAPTURE_UNSUPPORTED_HOST_REASON,
+        {
+          userMessage: PCAP_CAPTURE_UNSUPPORTED_HOST_REASON,
+          remediationAction: PCAP_CAPTURE_HOST_REMEDIATION,
+        },
+      );
+
 /** Which stage an unsuccessful limited capture command's exit belongs to. */
 export type PcapLimitedExitStage =
   | { readonly stage: "tool" }
@@ -70,6 +93,7 @@ const PCAP_CPU_SECONDS = 300;
 
 /** Own native capture admission and the exact enforced resource profile. */
 export const preparePcapNativeBound = async (
+  platform: NodeJS.Platform,
   environment: Readonly<Record<string, string | undefined>>,
   resources: ArtifactAnalysisResources,
   probe: (
@@ -87,7 +111,7 @@ export const preparePcapNativeBound = async (
   nativeBound: NonNullable<Parameters<typeof runPcapCommand>[0]["nativeBound"]>;
   limitations: readonly string[];
 }> => {
-  if (process.platform === "win32") {
+  if (platform === "win32") {
     return {
       nativeBound: {
         memoryLimitBytes: BOUNDED_PRODUCER_LIMITS.address_space_bytes,
@@ -97,12 +121,8 @@ export const preparePcapNativeBound = async (
       ],
     };
   }
-  if (!pcapCaptureHostSupported(process.platform)) {
-    const reason = PCAP_CAPTURE_UNSUPPORTED_HOST_REASON;
-    throw new AnalysisCapabilityUnavailableError("pcap", operation, reason, {
-      userMessage: reason,
-    });
-  }
+  const hostRefusal = pcapCaptureHostRefusal(platform, operation);
+  if (hostRefusal !== undefined) throw hostRefusal;
   const configured = environment[PRLIMIT_COMMAND_ENV] ?? "/usr/bin/prlimit";
   let probeFailure: AnalysisError | undefined;
   let capturedOutput: AnalysisCapturedOutput | undefined;
@@ -166,9 +186,7 @@ export const preparePcapNativeBound = async (
     return { nativeBound, limitations };
   } catch (cause) {
     if (signal?.aborted === true && !(cause instanceof AnalysisError))
-      throw new AnalysisCancelledError(operation, {
-        cause: signal.reason,
-      });
+      throw cancelledBy(operation, signal);
     if (cause instanceof AnalysisError) throw cause;
     const reason =
       "Cannot establish the selected Linux resource limiter before processing capture bytes.";
@@ -180,7 +198,7 @@ export const preparePcapNativeBound = async (
         configuration_key: PRLIMIT_COMMAND_ENV,
         configured,
       },
-      userMessage: `${reason} (${cause instanceof Error ? cause.message : String(cause)}) ${PCAP_LIMITER_REMEDIATION}`,
+      userMessage: `${reason} (${errorMessage(cause)}) ${PCAP_LIMITER_REMEDIATION}`,
       remediationAction: PCAP_LIMITER_REMEDIATION,
     });
   }

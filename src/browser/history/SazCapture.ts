@@ -1,15 +1,20 @@
 import { captureBudgets } from "./CaptureBudgets.js";
-import { ZipArtifactReader } from "../../artifacts/ZipArtifactReader.js";
 import {
   ArtifactReaderFailure,
   type ArtifactEntry,
-} from "../../artifacts/ArtifactReader.js";
+  ZipArtifactReader,
+} from "../../resources/index.js";
 import type { WebNetworkCaptureRecord } from "../../domain/webNetworkCapture.js";
 import { SAZ_CAPTURE_PROVIDER_IDENTITY } from "./CaptureProviderIdentities.js";
 import { CaptureFormatError } from "./CaptureFormatError.js";
 import { decodeSazHttp } from "./SazHttp.js";
 import { decodeSazMetadata } from "./SazMetadata.js";
 import { projectSazRecord, type SazValue } from "./SazProjection.js";
+import {
+  operationZipMemberCount,
+  ZIP_MEMBER_COUNT_PARAMETER,
+  zipMemberCountReason,
+} from "../../config/artifactMemberCount.js";
 
 const SESSION_MEMBER_KINDS = {
   "c.txt": "request",
@@ -30,11 +35,15 @@ interface SessionMember {
 export const decodeSazCapture = async (
   snapshotPath: string,
   sensitiveValues: readonly string[],
+  memberCount: number = operationZipMemberCount(process.env).value,
 ) => {
   const reader = new ZipArtifactReader(
     snapshotPath,
     "zip",
     captureBudgets().inputBytes,
+    undefined,
+    undefined,
+    memberCount,
   );
   try {
     const groups = new Map<string, SessionMember[]>();
@@ -191,11 +200,31 @@ export const decodeSazCapture = async (
     };
   } catch (cause: unknown) {
     if (cause instanceof CaptureFormatError) throw cause;
-    if (cause instanceof ArtifactReaderFailure && cause.reason === "limit")
+    if (cause instanceof ArtifactReaderFailure && cause.reason === "limit") {
+      // A ceiling the ZIP reader names stays its own. Member count stays a
+      // count. The metadata read budget this decoder gave the reader is the
+      // expanded-input budget.
+      if (cause.fixedAllowance !== undefined)
+        throw new CaptureFormatError(
+          {
+            fixedAllowance: cause.fixedAllowance,
+            boundary: cause.boundary ?? "memory",
+          },
+          cause.message,
+        );
+      if (cause.readerLimit?.parameter === ZIP_MEMBER_COUNT_PARAMETER)
+        throw new CaptureFormatError(
+          {
+            name: "zip-member-count",
+            maximum: cause.readerLimit.effective_value,
+          },
+          zipMemberCountReason(cause.readerLimit.effective_value),
+        );
       throw new CaptureFormatError(
         { name: "expanded-input", maximum: captureBudgets().inputBytes },
         "SAZ archive exceeds the ZIP reader's resource budget.",
       );
+    }
     throw new CaptureFormatError(
       "malformed",
       "SAZ archive or session data is malformed or fails ZIP integrity validation.",

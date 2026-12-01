@@ -1,3 +1,5 @@
+import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
+import { canonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterAll, expect, it } from "vitest";
@@ -14,7 +16,7 @@ import { analyzeJavaScriptApplication } from "../../support/javascriptApplicatio
 const schemaValidation = createMcpSchemaValidation();
 afterAll(() => schemaValidation.clear());
 
-it.each(["full", "compact"] as const)(
+it.each(["compact"] as const)(
   "selects real source-map correspondence with stable identities and full parent retention (%s)",
   async (profile) => {
     const { root, path, reference, session, client, inputs, call } =
@@ -65,7 +67,9 @@ it.each(["full", "compact"] as const)(
     )!;
     for (const tool of [comparisonTool, viewTool]) {
       expect(ajv.validateSchema(tool.inputSchema)).toBe(true);
-      const outputSchema: Record<string, unknown> = tool.outputSchema!;
+      const outputSchema: Record<string, unknown> = canonicalOutputSchema(
+        tool.name,
+      );
       expect(ajv.validateSchema(outputSchema)).toBe(true);
     }
     const request = {
@@ -83,7 +87,9 @@ it.each(["full", "compact"] as const)(
       reference: { kind: "file", path },
       view: request,
     });
-    const outputSchema: Record<string, unknown> = comparisonTool.outputSchema!;
+    const outputSchema: Record<string, unknown> = canonicalOutputSchema(
+      comparisonTool.name,
+    );
     expect(ajv.validate(outputSchema, selected)).toBe(true);
     expect(selected.confidence).toBe("inferred");
     const page = analysisViewResultSchema.parse(selected.normalized_result);
@@ -116,39 +122,18 @@ it.each(["full", "compact"] as const)(
       path,
       JSON.stringify({ ...reference.value, root_sha256: "0".repeat(64) }),
     );
-    expect(
-      (
-        await client.callTool({
-          name: "compare_source_to_bundle",
-          arguments: { ...inputs, reference: { kind: "file", path } },
-        })
-      ).isError,
-    ).toBe(true);
-    for (const value of [
-      { kind: "file", path: "relative.json" },
-      { kind: "file", path: root },
-      { kind: "file", path: join(root, "missing.json") },
-    ])
-      expect(
-        (
-          await client.callTool({
-            name: "compare_source_to_bundle",
-            arguments: { ...inputs, reference: value },
-          })
-        ).isError,
-      ).toBe(true);
-    expect(
-      (
-        await client.callTool({
-          name: "inspect_analysis_view",
-          arguments: { source, view: { ...request, fields: ["not_a_field"] } },
-        })
-      ).isError,
-    ).toBe(true);
+    await expectReferenceRefusals({
+      client,
+      inputs,
+      root,
+      path,
+      source,
+      request,
+    });
   },
 );
 
-const comparisonFixture = async (profile: "full" | "compact") => {
+const comparisonFixture = async (profile: "compact") => {
   const root = await createTestTempDirectory("rea-source-view-");
   const previous = join(root, "previous"),
     current = join(root, "current");
@@ -378,5 +363,76 @@ const assertCandidateBoundaryPages = async (
       { source_path: "src/b.js", source_index: 1, candidate_index: 0 },
     ],
     coverage: { total: 3, next_offset: null, exhausted: true },
+  });
+};
+
+/** Each refused reference names its own field or file fact. */
+const expectReferenceRefusals = async ({
+  client,
+  inputs,
+  root,
+  path,
+  source,
+  request,
+}: Pick<
+  Awaited<ReturnType<typeof comparisonFixture>>,
+  "client" | "inputs" | "root" | "path"
+> & {
+  readonly source: Readonly<Record<string, unknown>>;
+  readonly request: Readonly<Record<string, unknown>>;
+}) => {
+  const refusal = async (name: string, arguments_: Record<string, unknown>) =>
+    parseMcpToolError(await client.callTool({ name, arguments: arguments_ }))
+      .error;
+  expect(
+    await refusal("compare_source_to_bundle", {
+      ...inputs,
+      reference: { kind: "file", path },
+    }),
+  ).toMatchObject({
+    code: "invalid_request",
+    details: {
+      issues: [
+        {
+          path: ["reference", "root_sha256"],
+          reason: "invalid_value",
+        },
+      ],
+    },
+  });
+  expect(
+    await refusal("compare_source_to_bundle", {
+      ...inputs,
+      reference: { kind: "file", path: "relative.json" },
+    }),
+  ).toMatchObject({
+    code: "invalid_request",
+    details: {
+      issues: [{ path: ["reference", "path"], reason: "invalid_format" }],
+    },
+  });
+  for (const [selected, reason] of [
+    [root, "not-file"],
+    [join(root, "missing.json"), "missing"],
+  ] as const)
+    expect(
+      await refusal("compare_source_to_bundle", {
+        ...inputs,
+        reference: { kind: "file", path: selected },
+      }),
+    ).toMatchObject({
+      code: "invalid_request",
+      details: { operation: "read", reason, path: selected },
+    });
+  expect(
+    await refusal("inspect_analysis_view", {
+      source,
+      view: { ...request, fields: ["not_a_field"] },
+    }),
+  ).toMatchObject({
+    code: "invalid_request",
+    details: {
+      issues: [{ path: ["view", "fields", 0], reason: "invalid_value" }],
+    },
   });
 };

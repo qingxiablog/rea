@@ -1,3 +1,4 @@
+import { HOST_PLATFORM } from "../../../src/platform/HostPlatform.js";
 import { currentClientRegistrationCommand } from "../../../src/application/ClientRegistrationIdentity.js";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -30,6 +31,9 @@ import { clearClientLocationEnvironment } from "../../fixtures/clientEnvironment
 const command = currentClientRegistrationCommand({
   platform: process.platform,
 });
+
+const ownedYamlInline = `{command: ${JSON.stringify(command[0])}, args: ${JSON.stringify(command.slice(1))}}`;
+const ownedYamlBlock = `command: ${JSON.stringify(command[0])}\n    args: ${JSON.stringify(command.slice(1))}`;
 
 beforeEach(clearClientLocationEnvironment);
 afterEach(() => vi.unstubAllEnvs());
@@ -91,8 +95,7 @@ describe("Hermes registration source retention", () => {
     const directory = join(home, ".hermes");
     await mkdir(directory);
     const path = join(directory, "config.yaml");
-    const original =
-      "shared: &shared\n  mcp_servers:\n    rea: {command: rea, args: [mcp]}\n    other: {command: other-server}\n<<: *shared\n";
+    const original = `shared: &shared\n  mcp_servers:\n    rea: ${ownedYamlInline}\n    other: {command: other-server}\n<<: *shared\n`;
     await writeFile(path, original);
     const client = supportedClients(home, process.platform, {
       HERMES_HOME: directory,
@@ -125,8 +128,7 @@ describe("Hermes inherited registration removal", () => {
     const directory = join(home, ".hermes");
     await mkdir(directory);
     const path = join(directory, "config.yaml");
-    const original =
-      "shared: &shared\n  mcp_servers:\n    rea: {command: rea, args: [mcp]}\n    other: {command: other-server}\n<<: *shared\n";
+    const original = `shared: &shared\n  mcp_servers:\n    rea: ${ownedYamlInline}\n    other: {command: other-server}\n<<: *shared\n`;
     await writeFile(path, original);
     const client = supportedClients(home, process.platform, {
       HERMES_HOME: directory,
@@ -138,14 +140,16 @@ describe("Hermes inherited registration removal", () => {
     const configured = await readFile(path, "utf8");
     expect(await systemUninstallHost(home).removeClient(client)).toMatchObject({
       status: "failed",
-      detail: expect.stringContaining("inherited from a YAML merge"),
+      detail: expect.stringContaining(
+        "Remove it at the shared source before rerunning uninstall",
+      ),
     });
     expect(await readFile(path, "utf8")).toBe(configured);
   });
 
   it.each([
-    "shared: &shared\n  rea: {command: rea, args: [mcp]}\nmcp_servers:\n  <<: *shared\n",
-    "shared: &shared\n  mcp_servers:\n    rea: {command: rea, args: [mcp]}\n<<: *shared\n",
+    `shared: &shared\n  rea: ${ownedYamlInline}\nmcp_servers:\n  <<: *shared\n`,
+    `shared: &shared\n  mcp_servers:\n    rea: ${ownedYamlInline}\n<<: *shared\n`,
   ])(
     "reports an inherited registration without writing its shared source",
     async (original) => {
@@ -176,8 +180,7 @@ describe("Hermes inherited registration removal", () => {
     const directory = join(home, ".hermes");
     await mkdir(directory);
     const path = join(directory, "config.yaml");
-    const original =
-      "server_name: &server_name rea\nmcp_servers:\n  ? *server_name\n  :\n    command: rea\n    args: [mcp]\n    marker: retained\n";
+    const original = `server_name: &server_name rea\nmcp_servers:\n  ? *server_name\n  :\n    command: ${JSON.stringify(command[0])}\n    args: ${JSON.stringify(command.slice(1))}\n    marker: retained\n`;
     await writeFile(path, original);
     const client = supportedClients(home, process.platform, {
       HERMES_HOME: directory,
@@ -203,8 +206,7 @@ describe("Hermes inherited registration removal", () => {
     const directory = join(home, ".hermes");
     await mkdir(directory);
     const path = join(directory, "config.yaml");
-    const original =
-      "defaults: &defaults\n  metadata: {marker: old}\nmcp_servers:\n  rea:\n    <<: *defaults\n    command: rea\n    args: [mcp]\n";
+    const original = `defaults: &defaults\n  metadata: {marker: old}\nmcp_servers:\n  rea:\n    <<: *defaults\n    command: ${JSON.stringify(command[0])}\n    args: ${JSON.stringify(command.slice(1))}\n`;
     await writeFile(path, original);
     const client = supportedClients(home, process.platform, {
       HERMES_HOME: directory,
@@ -227,8 +229,7 @@ describe("Hermes inherited registration removal", () => {
     const directory = join(home, ".hermes");
     await mkdir(directory);
     const path = join(directory, "config.yaml");
-    const original =
-      'mcp_servers:\n  rea:\n    command: rea\n    args: [mcp]\n    1: numeric\n    "1": string\n';
+    const original = `mcp_servers:\n  rea:\n    command: ${JSON.stringify(command[0])}\n    args: ${JSON.stringify(command.slice(1))}\n    1: numeric\n    "1": string\n`;
     await writeFile(path, original);
     const client = supportedClients(home, process.platform, {
       HERMES_HOME: directory,
@@ -251,7 +252,7 @@ describe("Hermes inherited registration removal", () => {
       const directory = join(home, ".hermes");
       await mkdir(directory);
       const path = join(directory, "config.yaml");
-      const original = `mcp_servers:\n  rea:\n    command: rea\n    args: [mcp]\n    metadata:\n${keys}\n`;
+      const original = `mcp_servers:\n  rea:\n    command: ${JSON.stringify(command[0])}\n    args: ${JSON.stringify(command.slice(1))}\n    metadata:\n${keys}\n`;
       await writeFile(path, original);
       const client = supportedClients(home, process.platform, {
         HERMES_HOME: directory,
@@ -312,7 +313,12 @@ describe("Hermes configuration paths", () => {
       expect(client.markerPath).toBe(selected);
       expect(client.configPath).toBe(`${selected}/config.yaml`);
       expect(
-        clientSkillDirectories(home, ["hermes"], environment).directories,
+        clientSkillDirectories(
+          home,
+          ["hermes"],
+          environment,
+          HOST_PLATFORM.platform,
+        ).directories,
       ).toEqual([{ client: "hermes", directory: `${selected}/skills` }]);
       expect(
         await configureClientConfiguration(client, {}, command),
@@ -446,7 +452,12 @@ describe("Hermes unresolved home identity", () => {
       if (client === undefined) throw new Error("missing Hermes client");
       expect(client.markerPath).toBe(selected);
       expect(
-        clientSkillDirectories(home, ["hermes"], environment).directories,
+        clientSkillDirectories(
+          home,
+          ["hermes"],
+          environment,
+          HOST_PLATFORM.platform,
+        ).directories,
       ).toEqual([{ client: "hermes", directory: join(selected, "skills") }]);
       expect(
         await configureClientConfiguration(client, {}, command),
@@ -483,7 +494,12 @@ describe("Hermes unresolved home identity", () => {
       });
       expect(client).not.toHaveProperty("markerPath");
       expect(
-        clientSkillDirectories(home, ["hermes"], environment),
+        clientSkillDirectories(
+          home,
+          ["hermes"],
+          environment,
+          HOST_PLATFORM.platform,
+        ),
       ).toMatchObject({
         directories: [],
         unresolved: [{ client: "hermes", path: selected }],
@@ -510,7 +526,7 @@ describe("Hermes YAML shape diagnostics", () => {
   it.each(
     [
       "!!set {rea: null}",
-      "!!omap [{rea: {command: rea, args: [mcp]}}]",
+      `!!omap [{rea: ${ownedYamlInline}}]`,
       "!!timestamp 2001-12-15",
       "!!binary cmVh",
     ]
@@ -605,7 +621,12 @@ mcp_servers:
       display: { language: "en" },
       mcp_servers: {
         other: { command: "other-server" },
-        rea: { command: command[0], args: command.slice(1), enabled: true },
+        rea: {
+          command: command[0],
+          args: command.slice(1),
+          enabled: true,
+          timeout: 450,
+        },
       },
     });
 
@@ -700,6 +721,7 @@ mcp_servers:
           args: command.slice(1),
           env: environment,
           enabled: true,
+          timeout: 450,
         },
       },
     });
@@ -709,7 +731,7 @@ mcp_servers:
     "refuses an environment value %s that Hermes parses as a non-string",
     async (value) => {
       const { home, client } = await hermesClient();
-      const original = `mcp_servers:\n  rea:\n    command: rea\n    args: [mcp]\n    env:\n      CUSTOM_SETTING: ${value}\n`;
+      const original = `mcp_servers:\n  rea:\n    command: ${JSON.stringify(command[0])}\n    args: ${JSON.stringify(command.slice(1))}\n    env:\n      CUSTOM_SETTING: ${value}\n`;
       await writeFile(client.configPath, original);
       expect(
         await inspectClientConfiguration(client, {}, command),
@@ -723,6 +745,7 @@ mcp_servers:
       expect(
         (
           await readClientRegistrationStatuses(home, "rea", {
+            platform: HOST_PLATFORM.platform,
             environment: {},
           })
         ).find(({ client: name }) => name === "hermes"),
@@ -741,8 +764,7 @@ mcp_servers:
 describe("Hermes YAML empty configurations", () => {
   it("rejects multiple YAML documents before treating an empty first root as absent", async () => {
     const { client } = await hermesClient();
-    const original =
-      "---\n---\nmcp_servers:\n  rea:\n    command: rea\n    args: [mcp]\n";
+    const original = `---\n---\nmcp_servers:\n  rea:\n    command: ${JSON.stringify(command[0])}\n    args: ${JSON.stringify(command.slice(1))}\n`;
     await writeFile(client.configPath, original);
     expect(await inspectClientConfiguration(client, {}, command)).toMatchObject(
       { status: "invalid" },
@@ -776,7 +798,12 @@ describe("Hermes YAML empty configurations", () => {
       expect(text.slice(0, kept.length)).toBe(kept);
       expect(parseYaml(text)).toEqual({
         mcp_servers: {
-          rea: { command: command[0], args: command.slice(1), enabled: true },
+          rea: {
+            command: command[0],
+            args: command.slice(1),
+            enabled: true,
+            timeout: 450,
+          },
         },
       });
       expect(

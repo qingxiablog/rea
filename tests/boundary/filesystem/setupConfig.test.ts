@@ -22,10 +22,8 @@ import {
   clientConfigurationAligned,
 } from "../../../src/application/SetupClientConfiguration.js";
 import { resolveWindowsClaudeDesktopLocation } from "../../../src/application/ClaudeDesktopConfigLocation.js";
-import {
-  supportedClientRegistrationProfile,
-  supportedClients,
-} from "../../../src/application/SupportedClients.js";
+import { supportedClients } from "../../../src/application/SupportedClients.js";
+import { supportedClientRegistrationProfile } from "../../fixtures/clientRegistrationProfile.js";
 import { readClientRegistrationStatuses } from "../../../src/application/ClientRegistrationStatus.js";
 import { failedConfigurationMessage } from "../../../src/application/SetupClients.js";
 import { CURRENT_ENTRYPOINT_PATH } from "../../../src/process/CurrentEntrypointPath.js";
@@ -588,13 +586,13 @@ describe("JSON client configuration shape diagnostics", () => {
     {
       format: "json" as const,
       original:
-        '{"__proto__":{"mcpServers":{"rea":{"command":"rea","args":["mcp"]}}}}',
+        '{"__proto__":{"mcpServers":{"rea":{"command":"npx","args":["-y","rea-agents@6.6.0","mcp"]}}}}',
       serversKey: "mcpServers",
     },
     {
       format: "opencode" as const,
       original:
-        '{"mcp":{"__proto__":{"servers":{"rea":{"type":"local","command":["rea","mcp"]}}}}}',
+        '{"mcp":{"__proto__":{"servers":{"rea":{"type":"local","command":["npx","-y","rea-agents@6.6.0","mcp"]}}}}}',
       serversKey: "mcp",
     },
   ])(
@@ -612,16 +610,26 @@ describe("JSON client configuration shape diagnostics", () => {
       };
       await writeFile(configPath, original);
       expect(
-        await inspectClientConfiguration(client, {}, ["rea", "mcp"]),
+        await inspectClientConfiguration(client, {}, [
+          "npx",
+          "-y",
+          "rea-agents@6.6.0",
+          "mcp",
+        ]),
       ).toMatchObject({ status: "update" });
       expect(
-        await configureClientConfiguration(client, {}, ["rea", "mcp"]),
+        await configureClientConfiguration(client, {}, [
+          "npx",
+          "-y",
+          "rea-agents@6.6.0",
+          "mcp",
+        ]),
       ).toMatchObject({ status: "configured" });
       const document = JSON.parse(await readFile(configPath, "utf8"));
       expect(Object.hasOwn(document, serversKey)).toBe(true);
       expect(Object.hasOwn(document[serversKey], "rea")).toBe(true);
       expect(document[serversKey].rea.command).toEqual(
-        format === "json" ? "rea" : ["rea", "mcp"],
+        format === "json" ? "npx" : ["npx", "-y", "rea-agents@6.6.0", "mcp"],
       );
       const originalDocument = JSON.parse(original);
       expect(
@@ -633,7 +641,12 @@ describe("JSON client configuration shape diagnostics", () => {
       );
       expect(await readFile(`${configPath}.rea.backup`, "utf8")).toBe(original);
       expect(
-        await inspectClientConfiguration(client, {}, ["rea", "mcp"]),
+        await inspectClientConfiguration(client, {}, [
+          "npx",
+          "-y",
+          "rea-agents@6.6.0",
+          "mcp",
+        ]),
       ).toMatchObject({ status: "already_current" });
     },
   );
@@ -661,7 +674,12 @@ describe("JSON client configuration shape diagnostics", () => {
       expect(read.error.detail).toContain(problem);
       expect(read.error.detail).toContain("object");
       expect(
-        await inspectClientConfiguration(client, {}, ["rea", "mcp"]),
+        await inspectClientConfiguration(client, {}, [
+          "npx",
+          "-y",
+          "rea-agents@6.6.0",
+          "mcp",
+        ]),
       ).toEqual({
         status: "invalid",
         remediation: read.error.detail,
@@ -771,7 +789,8 @@ it("keeps setup and registration diagnostics blocked for an unrecognized Claude 
     "claude_desktop_config.json",
   );
   await mkdir(join(environment.APPDATA, "Claude"), { recursive: true });
-  const original = '{"mcpServers":{"rea":{"command":"rea","args":["mcp"]}}}\n';
+  const original =
+    '{"mcpServers":{"rea":{"command":"npx","args":["-y","rea-agents@6.6.0","mcp"]}}}\n';
   await writeFile(config, original);
   const client = supportedClients(home, "win32", environment).find(
     (client) => client.name === "claude_desktop",
@@ -790,7 +809,7 @@ it("keeps setup and registration diagnostics blocked for an unrecognized Claude 
       })
     ).find((status) => status.client === "claude_desktop"),
   ).toMatchObject({
-    state: "invalid",
+    state: "unknown",
     command: [],
     remediation: expect.stringContaining("does not fall back"),
   });
